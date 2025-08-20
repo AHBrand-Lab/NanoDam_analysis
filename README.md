@@ -6,9 +6,72 @@ This repository comprises R markdowns & python scripts accompanying the preview 
 *NanoDam identifies novel temporal transcription factors conserved between the Drosophila central brain and visual system*
 doi: [https://doi.org/10.1101/2021.06.07.447332](https://doi.org/10.1101/2021.06.07.447332)
 
-## Running damMer
+## ⚡ Quick Start for Ubuntu Single-Node Setup
 
-The suite of damMer python3 scripts automates the application of the damidseq_pipeline across a multitude of TaDa- or NanoDam-samples by performing all pairwise comparisons between (1.) one 'Dam-fusion'- (TaDa) or one 'NanoDam-tagged protein'-sample (NanoDam) and (2.) one 'Dam-only'- (TaDa) or one 'NanoDam-only'-sample (NanoDam). All damMer parts expect the 'slurm workload manager' on the local system as scripts will be submitted as individual slurm jobs for efficient parallelisation. ![See schematic overview.](https://github.com/robertkrautz/NanoDam_analysis/blob/master/20180123_workflow_damMer_v2.pdf)
+This repository has been refactored to run on a single Ubuntu server without SLURM/HPC dependencies.
+
+### 🚀 Installation
+
+1. **Clone the repository:**
+   ```bash
+   git clone https://github.com/your-repo/NanoDam_analysis.git
+   cd NanoDam_analysis
+   ```
+
+2. **Run the setup script:**
+   ```bash
+   chmod +x setup_ubuntu.sh
+   ./setup_ubuntu.sh
+   ```
+
+3. **Prepare your data:**
+   - Place genome indices in `resources/` directory
+   - Place GATC fragment files in `resources/` directory
+   - Ensure `quantile_norm_bedgraph.pl` and `average_tracks.pl` are in the project directory
+
+### 📋 Usage
+
+#### Step 1: Run damMer.py
+```bash
+python3 damMer.py \
+  -e experiment1.fastq.gz experiment2.fastq.gz \
+  -c control1.fastq.gz control2.fastq.gz \
+  --cores 8 \
+  -d dm6
+```
+
+#### Step 2: Run damMer_tracks.py
+```bash
+python3 damMer_tracks.py \
+  -r exp1-vs-ctrl1 exp2-vs-ctrl2 \
+  -o output_prefix \
+  -p experiment_name \
+  -c control_name \
+  --cores 8
+```
+
+#### Step 3: Run damMer_peaks.py
+```bash
+python3 damMer_peaks.py \
+  -r exp1-vs-ctrl1 exp2-vs-ctrl2 \
+  -o output_prefix
+```
+
+### 🔧 Key Changes from HPC Version
+
+- **No SLURM dependencies**: Direct command execution instead of job submission
+- **Parallel processing**: Uses Python's `ThreadPoolExecutor` for multi-core processing
+- **Ubuntu-optimized**: Default paths and dependencies for Ubuntu Server
+- **Error handling**: Improved error messages and logging
+- **Resource management**: Configurable CPU core usage
+
+---
+
+## Running damMer (Original HPC/SLURM Version)
+
+**Note: The sections below describe the original HPC version. For single-node Ubuntu setup, see the Quick Start section above.**
+
+The suite of damMer python3 scripts automates the application of the damidseq_pipeline across a multitude of TaDa- or NanoDam-samples by performing all pairwise comparisons between (1.) one 'Dam-fusion'- (TaDa) or one 'NanoDam-tagged protein'-sample (NanoDam) and (2.) one 'Dam-only'- (TaDa) or one 'NanoDam-only'-sample (NanoDam). The original version expected the 'slurm workload manager' on the local system as scripts were submitted as individual slurm jobs for efficient parallelisation. ![See schematic overview.](https://github.com/robertkrautz/NanoDam_analysis/blob/master/20180123_workflow_damMer_v2.pdf)
 
 ### [1.] 'damMer.py'
 

@@ -1,4 +1,4 @@
-#!/usr/local/bin/python3
+#!/usr/bin/env python3
 
 import argparse
 import os
@@ -8,31 +8,9 @@ import shlex
 import time
 import shutil
 import subprocess
+import multiprocessing
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
-
-shItr = 1
-tmpl = """\
-#!/bin/bash
-#!
-#! Name of the job:
-#SBATCH -J {name}
-#SBATCH --mail-type=END
-#SBATCH -m cyclic:fcyclic
-#SBATCH -N 1
-#SBATCH -n 8
-#SBATCH -p IACT
-#SBATCH --mail-user={mail}
-
-JOBID=$SLURM_JOB_ID
-
-echo -e "JobID: $JOBID\\n======"
-echo "Time: `date`"
-echo "Running on master node: `hostname`"
-echo "Current directory: `pwd`"
-echo -e "\\nExecuting command:\\n==================\\n{SBATCH_CMD}\\n"
-
-eval {SBATCH_CMD}
-"""
 
 ##-----------------##
 ##----Arguments----##
@@ -56,10 +34,10 @@ def parse_args():
         help = "Load defaults for species of interest."
         )
     parser.add_argument(
-        "-f", "--feedback",
-        type = str,
-        required = True,
-        help = "Complete mail address to receive slurm feedback."
+        "--cores",
+        type = int,
+        default = multiprocessing.cpu_count(),
+        help = "Number of CPU cores to use for parallel processing."
         )
     parser.add_argument(
         "-o", "--out",
@@ -88,7 +66,7 @@ def parse_args():
     parser.add_argument(
         "-m", "--macs2",
         type = str,
-        default = "/usr/bin/macs2",
+        default = "macs2",
         help = "Path to 'MACS2'."
         )
     parser.add_argument(
@@ -106,7 +84,7 @@ def parse_args():
     parser.add_argument(
         "-b", "--bgToBw",
         type = str,
-        default = "/usr/bin/bedGraphToBigWig",
+        default = "bedGraphToBigWig",
         help = "Path to 'bedGraphToBigWig'."
     )
 
@@ -219,32 +197,27 @@ def checkSl(dirLS, regex):
                 sys.stdout.write('\tAll files present.\n')
                 break
 
-def checkFin(jobIDs):
-    '''Check all provided jobIDs are no longer registered by slurm.'''
-
-    sys.stdout.write('\tWaiting for cluster.\n')
-    rest = True
-    while rest == True:
-        chk = subprocess.check_output(['squeue', '-h', '-o', '%i'])
-        chk = list(chk.decode("utf-8").strip().split())
-        if not set(jobIDs).intersection(chk):
-            rest = False
-            break
-        else:
-            time.sleep(1)
-            continue
-    sys.stdout.write('\tJob(s) finished.\n')
-
-def checkQue(jobIDs):
-    '''Check if jobs are registered by slurm.'''
-
-    sys.stdout.write('\tWaiting for cluster.\n')
-    chk = subprocess.check_output(['squeue', '-h', '-o', '%i'])
-    chk = list(chk.decode("utf-8").strip().split())
-    if set(jobIDs).issubset(chk):
-        sys.stdout.write('\tJob(s) running.\n')
-    else:
-        sys.exit("\nOne or more job(s) not running.\n")
+def execute_cmd(cmd, cwd=None):
+    '''Execute command directly without SLURM.'''
+    
+    sys.stdout.write(f"\tExecuting: {cmd[:80]}{'...' if len(cmd) > 80 else ''}\n")
+    
+    try:
+        result = subprocess.run(
+            shlex.split(cmd),
+            shell = False,
+            cwd = cwd,
+            capture_output = True,
+            text = True,
+            check = True
+        )
+        return result
+    except subprocess.CalledProcessError as e:
+        sys.stderr.write(f"Command failed: {cmd}\nError: {e.stderr}\n")
+        sys.exit(f"Command failed: {cmd}\nError: {e.stderr}\n")
+    except Exception as e:
+        sys.stderr.write(f"Unexpected error executing command: {cmd}\nError: {str(e)}\n")
+        sys.exit(f"Unexpected error executing command: {cmd}\nError: {str(e)}\n")
 
 def evalDir(path):
     try:
@@ -265,41 +238,37 @@ def createDir(ori,out,suf,files):
 
     return(dirName)
 
-def create_sh(cmd,mailAc):
-    '''OBS! 'dir' as in 'damMer.py' changed to 'os.getcwd()'.'''
-
-    global shItr
-    cmdName = re.compile('\..*').sub('', os.path.basename(cmd.split(" ")[0]))
-    #sys.stdout.write('\tcmdName:\t' + cmdName + "\n")
-    fileName = os.getcwd() + "/" + str(shItr) + "_" + cmdName + ".sh"
-    with open(fileName, 'w') as shOUT:
-        shOUT.write(tmpl.format(name=cmdName, SBATCH_CMD=cmd, mail=mailAc))
-    shItr += 1
-    return(fileName)
-
-def submit(cmdSH, dpdIDs=''):
-    '''dpdIDs should have format: 'afterok:<jobID1>:<jobID2>:etc.' '''
-
-    Sub = "sbatch" + \
-        " --dependency=" + dpdIDs + \
-        " --partition=IACT" + \
-        " -m cyclic:fcyclic" + \
-        " " + cmdSH
-    #sys.stdout.write("\tSubmit:\t" + str(Sub) + "\n")
-    try:
-        prc = subprocess.Popen(
-            shlex.split(Sub),
-            shell = False,
-            stderr = subprocess.PIPE,
-            stdout = subprocess.PIPE
-            )
-    except Exception as e:
-        sys.exit("\nERROR: 'devscript_damMer.py' aborted:\t" + type(e).__name__ + "\n")
-
-    jobID = str(prc.communicate()[0].decode("utf-8").split(" ")[3]).rstrip()
-    #sys.stdout.write("\tjobID:\t" + jobID + "\n")
-
-    return(jobID)
+def run_parallel_commands(commands, max_workers=None):
+    '''Run commands in parallel using ThreadPoolExecutor.'''
+    
+    if max_workers is None:
+        max_workers = min(len(commands), multiprocessing.cpu_count())
+    
+    if len(commands) == 1:
+        # Single command, execute directly
+        cmd, cwd = commands[0]
+        return execute_cmd(cmd, cwd)
+    
+    sys.stdout.write(f"\tRunning {len(commands)} commands with {max_workers} parallel workers\n")
+    
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_to_cmd = {
+            executor.submit(execute_cmd, cmd, cwd): (cmd, cwd) 
+            for cmd, cwd in commands
+        }
+        
+        results = []
+        for future in as_completed(future_to_cmd):
+            cmd, cwd = future_to_cmd[future]
+            try:
+                result = future.result()
+                results.append(result)
+                sys.stdout.write(f"\tCompleted: {cmd.split()[0]}\n")
+            except Exception as e:
+                sys.stderr.write(f"Error in command {cmd}: {str(e)}\n")
+                raise
+        
+        return results
 
 def readlines_reverse(filename):
     '''Retrieve individual lines from file end.'''
@@ -324,7 +293,7 @@ def screener(f):
 
     i = 0
     for qline in readlines_reverse(f):
-        if re.compile('.*All\s+done\..*').search(qline):
+        if re.compile(r'.*All\s+done\..*').search(qline):
             return(True)
         else:
             i += 1
@@ -334,8 +303,8 @@ def screener(f):
                 return(False)
 
 def extractor(path):
-    pat = re.compile('.*Reading\sdata\sfiles.*')
-    rec = re.compile('.*Using\s(.+?)\sas.*')
+    pat = re.compile(r'.*Reading\sdata\sfiles.*')
+    rec = re.compile(r'.*Using\s(.+?)\sas.*')
 
     tr = False
     sh = 0
@@ -356,7 +325,7 @@ def extractor(path):
 
     pres = dict()
     for k,v in sams.items():
-        pre = re.compile('^(.+?)(\..*)+').search(os.path.basename(v)).group(1)
+        pre = re.compile(r'^(.+?)(\..*)+').search(os.path.basename(v)).group(1)
         pres[k]=pre
 
     return(pres,dam)
@@ -368,7 +337,7 @@ def renamer(curDIR, ctrlpre, exppre):
     ##-------------------
     sl = [
         f for f in os.listdir() \
-        if re.compile('^slurm-.*\.out', re.IGNORECASE).search(f)
+        if re.compile(r'^slurm-.*\.out', re.IGNORECASE).search(f)
         ][0]
     #sys.stdout.write('\tslurm file:\t' + sl + '\n')
 
@@ -492,7 +461,7 @@ def peakCalling(macs2,genomeSize,ctrl,*trt):
 
     return(pkc)
 
-def quantNorm(ori,dir,quant,mailAc):
+def quantNorm(ori, dir, quant):
     '''
     Perform Quantile normalization on provided set of *.bedgraph files.
     'quantile_norm_bedgraph.pl'-script erases all trailing 'chr'-indicator.
@@ -502,55 +471,52 @@ def quantNorm(ori,dir,quant,mailAc):
     os.chdir(dir)
     fs = [f for f in os.listdir() if re.compile('.*\.gatc\.bedgraph').search(f)]
 
-    qna = "perl" + \
-        " " + quant + \
-        " " + ' '.join(fs)
-    qnaSH = create_sh(qna,mailAc)
-    #sys.stdout.write("\t" + qnaSH + "\n")
-    qnaID = submit(qnaSH)
+    if not fs:
+        sys.stderr.write("Warning: No .gatc.bedgraph files found for quantile normalization\n")
+        os.chdir(ori)
+        return
+
+    qna = f"perl {quant} {' '.join(fs)}"
+    execute_cmd(qna, cwd=dir)
 
     os.chdir(ori)
-    return(qnaID)
 
-def average(ori,dir,aver,mailAc):
+def average(ori, dir, aver):
     '''Average provided *.bedgraph files per GATC fragment.'''
 
     sys.stdout.write("\n>Averaging - '*.quant.norm.bedgraph' files\n")
     os.chdir(dir)
     qGFs = [f for f in os.listdir() if re.compile('.*quant\.norm\.bedgraph').search(f)]
 
-    avg = "perl" + \
-        " " + aver + \
-        " " + ' '.join(qGFs)
-    avgSH = create_sh(avg,mailAc)
-    #sys.stdout.write("\t" + avgSH + "\n")
+    if not qGFs:
+        sys.stderr.write("Warning: No .quant.norm.bedgraph files found for averaging\n")
+        os.chdir(ori)
+        return
 
-    avgID = submit(avgSH)
+    avg = f"perl {aver} {' '.join(qGFs)}"
+    execute_cmd(avg, cwd=dir)
 
     os.chdir(ori)
-    return(avgID)
 
-def bwer(ori,dir,chroms,bGTBW,mailAc):
+def bwer(ori, dir, chroms, bGTBW, max_workers=None):
     '''Convert all '*.quant.norm.*' files into *.bw format.'''
 
     sys.stdout.write("\n>Convert '*.quant.norm.*'-files into '*.bw'\n")
     os.chdir(dir)
     qnGFs = [f for f in os.listdir() if re.compile('.*\.quant\.norm.*').search(f)]
 
-    jobIDs = list()
+    if not qnGFs:
+        sys.stderr.write("Warning: No .quant.norm files found for bigwig conversion\n")
+        os.chdir(ori)
+        return
+
+    commands = []
     for qnGF in qnGFs:
-        bw = bGTBW + \
-            " " + qnGF + \
-            " " + chroms + \
-            " " + qnGF + ".bw"
-        bwSH = create_sh(bw,mailAc)
-        #sys.stdout.write("\t" + bwSH + "\n")
+        bw = f"{bGTBW} {qnGF} {chroms} {qnGF}.bw"
+        commands.append((bw, dir))
 
-        bwID = submit(bwSH)
-        jobIDs.append(bwID)
-
+    run_parallel_commands(commands, max_workers)
     os.chdir(ori)
-    return(jobIDs)
 
 ##---------------------##
 ##----Main_workflow----##
@@ -569,15 +535,12 @@ def main():
     ##Calculate_genomeSize
     ##--------------------
     if args.chrSize == None:
-        inDir = "/mnt/home1/brand/rk565/resources"
+        # Updated paths for single-node Ubuntu setup
+        inDir = "./resources"
         if args.defaults == "dm6":
-            args.chrSize = '/'.join(
-                [inDir, "dm6.chrom.sizes.mod"]
-            )
+            args.chrSize = os.path.join(inDir, "dm6.chrom.sizes.mod")
         elif args.defaults == "mm10":
-            args.chrSize = '/'.join(
-                [inDir, "mm10.chrom.sizes"]
-            )
+            args.chrSize = os.path.join(inDir, "mm10.chrom.sizes")
         else:
             sys.exit('Unsupported species: --defaults=[dm6/mm10].\n')
 
@@ -631,9 +594,9 @@ def main():
     sys.stdout.write('\n>Rename files & initiate peak calling\n')
     bGFs = list()
     damONs = list()
-    jobIDs = list()
+    peak_commands = list()
+    
     for el in args.repos:
-
         absDIR = os.path.abspath(el)
         os.chdir(absDIR)
         sys.stdout.write('\t' + absDIR + '\n')
@@ -642,28 +605,20 @@ def main():
         bGFs.append(nbGF)
         damONs.append(damOnlyNew)
 
-        ##Create_peak_calling_commands_&_scripts
-        ##--------------------------------------
-        pcc = peakCalling(macuse,genSize,damNew,expNew)
-        pccSH = create_sh(pcc,args.feedback)
-        pccDO = peakCalling(macuse,genSize,damNew)
-        pccDOSH = create_sh(pccDO,args.feedback)
-
-        ##Submit_peak_calling_scripts
+        ##Create_peak_calling_commands
         ##---------------------------
-        #sys.stdout.write("\tPC_trt-vs-ctrl:\t" + pccSH + "\n")
-        jobID = submit(pccSH)
-        jobIDs.append(jobID)
-        #sys.stdout.write("\tPC_ctrl-alone:\t" + pccDOSH + "\n")
-        jobID = submit(pccDOSH)
-        jobIDs.append(jobID)
+        pcc = peakCalling(macuse, genSize, damNew, expNew)
+        pccDO = peakCalling(macuse, genSize, damNew)
+        
+        peak_commands.append((pcc, absDIR))
+        peak_commands.append((pccDO, absDIR))
 
         os.chdir(oriDIR)
 
-    #Check_all_peak_calling_jobs_are_queued
+    ##Execute_peak_calling_jobs_in_parallel
     ##-------------------------------------
-    sys.stdout.write("\n>Check peak calling jobs\n")
-    checkQue(jobIDs)
+    sys.stdout.write("\n>Running peak calling jobs in parallel\n")
+    run_parallel_commands(peak_commands, max_workers=args.cores)
 
     ##Deduplicate_damONs
     ##------------------
@@ -685,32 +640,20 @@ def main():
     ##Process_'*.bedgraph'_files
     ##--------------------------
     ##Quantile_normalize_all_bGFs
-    jobID = quantNorm(oriDIR,bGFDIR,qnause,args.feedback)
-    ##Check_normalization_job_finished
-    checkFin([jobID])
+    quantNorm(oriDIR, bGFDIR, qnause)
     ##Average_all_normalized_bGFs
-    jobID = average(oriDIR,bGFDIR,avguse,args.feedback)
-    ##Ensure_all_jobs_are_finished
-    checkFin([jobID])
+    average(oriDIR, bGFDIR, avguse)
     ##Convert_*.bedgraph_files_into_*.bw
-    jobIDs = bwer(oriDIR,bGFDIR,args.chrSize,bwuse,args.feedback)
-    ##Ensure_all_jobs_are_running
-    checkQue(jobIDs)
+    bwer(oriDIR, bGFDIR, args.chrSize, bwuse, max_workers=args.cores)
 
-    ##Process_DamOnly_'*.bedgraph'in_files
-    ##------------------------------------
+    ##Process_DamOnly_'*.bedgraph'_files
+    ##-----------------------------------
     ##Quantile_normalize_all_DamOnlyNew_files
-    jobID = quantNorm(oriDIR,damONDIR,qnause,args.feedback)
-    ##Check_normalization_job_finished
-    checkFin([jobID])
+    quantNorm(oriDIR, damONDIR, qnause)
     ##Average_all_normalized_damONs
-    jobID = average(oriDIR,damONDIR,avguse,args.feedback)
-    ##Ensure_all_jobs_are_running
-    checkFin([jobID])
+    average(oriDIR, damONDIR, avguse)
     ##Convert_*.bedgraph_files_into_*.bw
-    jobIDs = bwer(oriDIR,damONDIR,args.chrSize,bwuse,args.feedback)
-    ##Ensure_all_jobs_are_running
-    checkQue(jobIDs)
+    bwer(oriDIR, damONDIR, args.chrSize, bwuse, max_workers=args.cores)
 
     sys.stdout.write('\nAll done.\n')
 

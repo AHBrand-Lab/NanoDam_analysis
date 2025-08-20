@@ -1,4 +1,4 @@
-#!/usr/local/bin/python3
+#!/usr/bin/env python3
 
 import argparse
 import os
@@ -11,6 +11,8 @@ import subprocess
 import pandas as pd
 import numpy as np
 import pybedtools
+import multiprocessing
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
 
 FDRs=(
@@ -41,6 +43,12 @@ def parse_args():
         type = str,
         required = True,
         help = "Directory for output."
+        )
+    parser.add_argument(
+        "--cores",
+        type = int,
+        default = multiprocessing.cpu_count(),
+        help = "Number of CPU cores to use for parallel processing."
         )
 
     arguments = parser.parse_args()
@@ -73,7 +81,7 @@ def checkSl(dirLS, regex):
                             ]\
                 )
             if not all(value == True for value in fir.values()):
-                #time.sleep(1)
+                # No need to sleep in single-node execution
                 continue
             else:
                 rist = False
@@ -107,7 +115,7 @@ def renamer(curDIR):
     try:
         sls = [ \
             f for f in os.listdir() \
-            if re.compile('^slurm-.*\.out').search(f) \
+            if re.compile(r'^slurm-.*\.out').search(f) \
             ]
     except IndexError:
         sys.stdout.write("\t'slurm-*.out'-file already renamed.\n")
@@ -121,7 +129,7 @@ def renamer(curDIR):
             str( \
                 curDIR + '/' + \
                 date + '_' + \
-                re.sub('(\..*)$', '', sl) + \
+                re.sub(r'(\..*)$', '', sl) + \
                 '.log'
                 )
             )
@@ -131,7 +139,7 @@ def renamer(curDIR):
     bP = os.path.abspath(
         [\
             f for f in os.listdir() \
-            if re.compile('^(?=(.*-vs-)).*\.broadPeak$').search(f)\
+            if re.compile(r'^(?=(.*-vs-)).*\.broadPeak$').search(f)\
         ][0]\
     )
     ##Identify_DamOnly_'*.broadPeak'-file
@@ -139,7 +147,7 @@ def renamer(curDIR):
     bPDN = os.path.abspath(
         [\
             f for f in os.listdir() \
-            if re.compile('^(?!(.*-vs-)).*\.broadPeak$').search(f)\
+            if re.compile(r'^(?!(.*-vs-)).*\.broadPeak$').search(f)\
         ][0]
     )
     return(bP,bPDN)
@@ -187,7 +195,7 @@ def reader(file, cols = [
 def populater(ori,dir):
 
     os.chdir(dir)
-    bPs = [f for f in os.listdir() if re.compile('^.*\.broadPeak').search(f)]
+    bPs = [f for f in os.listdir() if re.compile(r'^.*\.broadPeak').search(f)]
 
     for el in bPs:
         sys.stdout.write("\t" + el + "\n")

@@ -1,9 +1,12 @@
-#!/usr/local/bin/python3
+#!/usr/bin/env python3
 '''
+DamMer - DamID-seq analysis pipeline for Ubuntu single-node execution
+Refactored from HPC/SLURM version for single Ubuntu server
+
 #Parse_files_into_'damMer.py'-script:
 dam=($(find . -type f -iname "*.fastq.gz" -and -iname "dam_*"))
 exp=($(find . -type f -iname "*.fastq.gz" -and -iname "experiment_*"))
-python3 ~/Desktop/damMer.py -e "${exp[@]}" -c "${dam[@]}"
+python3 damMer.py -e "${exp[@]}" -c "${dam[@]}" --cores 8
 '''
 
 import argparse
@@ -17,31 +20,9 @@ import errno
 import subprocess
 import shlex
 import time
+import multiprocessing
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
-
-shItr = 1
-tmpl = """\
-#!/bin/bash
-#!
-#! Name of the job:
-#SBATCH -J {name}
-#SBATCH --mail-type=END
-#SBATCH -m cyclic:fcyclic
-#SBATCH -N 1
-#SBATCH -n 8
-#SBATCH -p IACT
-#SBATCH --mail-user={mail}
-
-JOBID=$SLURM_JOB_ID
-
-echo -e "JobID: $JOBID\\n======"
-echo "Time: `date`"
-echo "Running on master node: `hostname`"
-echo "Current directory: `pwd`"
-echo -e "\\nExecuting command:\\n==================\\n{SBATCH_CMD}\\n"
-
-eval {SBATCH_CMD}
-"""
 
 ##-----------------##
 ##----Arguments----##
@@ -72,10 +53,10 @@ def parse_args():
         help = "Load defaults for species of interest."
         )
     parser.add_argument(
-        "-f", "--feedback",
-        type = str,
-        required = True,
-        help = "Complete mail address to receive slurm feedback."
+        "--cores",
+        type = int,
+        default = multiprocessing.cpu_count(),
+        help = "Number of CPU cores to use for parallel processing."
         )
     parser.add_argument(
         "-i", "--index",
@@ -92,14 +73,14 @@ def parse_args():
     parser.add_argument(
         "-b", "--bow2dir",
         type = str,
-        default = "/usr/bin/bowtie2",
+        default = "bowtie2",
         help = "Path to bowtie2 executables."
         )
     parser.add_argument(
         "-s", "--samdir",
         type = str,
-        default = "usr/bin/samtools",
-        help = "Path to samtools_mt executables."
+        default = "samtools",
+        help = "Path to samtools executables."
         )
     parser.add_argument(
         "-q", "--damidseq",
@@ -341,7 +322,7 @@ def matcher(strings):
     '''Identify common denominator string amongst filenames.'''
 
     strings = [
-        re.compile('(.*/.*?)(\..*)+$').search(stri).group(1) \
+        re.compile(r'(.*/.*?)(\..*)+$').search(stri).group(1) \
         for stri in strings\
         ]
 
@@ -355,69 +336,84 @@ def matcher(strings):
     sys.stdout.write("\tPrefix: " + match + "\n")
     return(match)
 
-def create_sh(cmd,mailAc):
-    '''Create submission script for current command.'''
-
-    global shItr
-    cmdName = re.compile('\..*').sub('', os.path.basename(cmd.split(" ")[0]))
-    fileName = dir + "/" + str(shItr) + "_" + cmdName + ".sh"
-    with open(fileName, 'w') as shOUT:
-        shOUT.write(tmpl.format(name=cmdName, SBATCH_CMD=cmd, mail=mailAc))
-    shItr += 1
-    return(fileName)
-
-def submit(cmdSH, dpdIDs=''):
-    '''
-    Submit the script for the current command.
-    dpdIDs should have format: 'afterok:<jobID1>:<jobID2>:etc.'
-    '''
-
-    Sub = "sbatch" + \
-        " --dependency=" + dpdIDs + \
-        " --partition=IACT" + \
-        " -m cyclic:fcyclic" + \
-        " " + cmdSH
-    #sys.stdout.write("\nSub command: " + str(shlex.split(Sub)) + "\n")
+def execute_cmd(cmd, cwd=None):
+    '''Execute command directly without SLURM.'''
+    
+    sys.stdout.write(f"\tExecuting: {cmd[:100]}{'...' if len(cmd) > 100 else ''}\n")
+    logging.info(f'Executing command: {cmd}')
+    
     try:
-        prc = subprocess.Popen(
-            shlex.split(Sub),
+        result = subprocess.run(
+            shlex.split(cmd),
             shell = False,
-            stderr = subprocess.PIPE,
-            stdout = subprocess.PIPE
-            )
+            cwd = cwd,
+            capture_output = True,
+            text = True,
+            check = True
+        )
+        logging.info(f'Command completed successfully: {cmd}')
+        return result
+    except subprocess.CalledProcessError as e:
+        logging.error(f'Command failed: {cmd}')
+        logging.error(f'Error output: {e.stderr}')
+        sys.exit(f"Command failed: {cmd}\nError: {e.stderr}\n")
     except Exception as e:
-        sys.exit("devscript_damMer.py aborted due to:\t" + type(e).__name__ + "\n")
+        logging.error(f'Unexpected error executing command: {cmd}')
+        logging.error(f'Error: {str(e)}')
+        sys.exit(f"Unexpected error executing command: {cmd}\nError: {str(e)}\n")
 
-    jobID = str(prc.communicate()[0].decode("utf-8").split(" ")[3]).rstrip()
-    #sys.stdout.write("ID of current job: " + jobID + "\n")
-    return(jobID)
+def copy_files_parallel(file_pairs, max_workers=None):
+    '''Copy files in parallel using ThreadPoolExecutor.'''
+    
+    def copy_file_pair(src_exp, src_ctrl, dest_dir):
+        '''Copy both experimental and control files to destination.'''
+        try:
+            shutil.copy2(src_exp, dest_dir)
+            shutil.copy2(src_ctrl, dest_dir)
+            return f"Copied {os.path.basename(src_exp)} and {os.path.basename(src_ctrl)} to {dest_dir}"
+        except Exception as e:
+            return f"Error copying files to {dest_dir}: {str(e)}"
+    
+    if max_workers is None:
+        max_workers = min(len(file_pairs), multiprocessing.cpu_count())
+    
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_to_pair = {
+            executor.submit(copy_file_pair, exp, ctrl, dest): (exp, ctrl, dest) 
+            for exp, ctrl, dest in file_pairs
+        }
+        
+        for future in as_completed(future_to_pair):
+            exp, ctrl, dest = future_to_pair[future]
+            try:
+                result = future.result()
+                sys.stdout.write(f"\t{result}\n")
+            except Exception as e:
+                sys.stderr.write(f"Error copying files for {dest}: {str(e)}\n")
+                raise
 
-def checkFin(jobIDs):
-    '''Check all provided jobIDs are no longer registered by slurm.'''
-
-    sys.stdout.write('\nWaiting for cluster.\n')
-    rest = True
-    while rest == True:
-        chk = subprocess.check_output(['squeue', '-h', '-o', '%i'])
-        chk = list(chk.decode("utf-8").strip().split())
-        if not set(jobIDs).intersection(chk):
-            rest = False
-            break
-        else:
-            time.sleep(1)
-            continue
-    sys.stdout.write('Job(s) finished.\n')
-
-def checkQue(jobIDs):
-    '''Check if jobs are registered by slurm.'''
-
-    sys.stdout.write('\nWaiting for cluster.\n')
-    chk = subprocess.check_output(['squeue', '-h', '-o', '%i'])
-    chk = list(chk.decode("utf-8").strip().split())
-    if set(jobIDs).issubset(chk):
-        sys.stdout.write('Job(s) running.\n')
-    else:
-        sys.exit("One or more job(s) not running.\n")
+def run_damidseq_parallel(commands, max_workers=None):
+    '''Run damidseq_pipeline commands in parallel.'''
+    
+    if max_workers is None:
+        max_workers = min(len(commands), multiprocessing.cpu_count())
+    
+    sys.stdout.write(f"\tRunning {len(commands)} damidseq jobs with {max_workers} parallel workers\n")
+    
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_to_cmd = {
+            executor.submit(execute_cmd, cmd, cwd): (cmd, cwd) 
+            for cmd, cwd in commands
+        }
+        
+        for future in as_completed(future_to_cmd):
+            cmd, cwd = future_to_cmd[future]
+            try:
+                result = future.result()
+                sys.stdout.write(f"\tCompleted: {os.path.basename(cwd)}\n")
+            except Exception as e:
+                sys.stderr.write(f"Error in damidseq for {cwd}: {str(e)}\n")
+                raise
 
 ##---------------------##
 ##----Main_workflow----##
@@ -435,22 +431,14 @@ def main():
     ##--------------------------------
     '''In absence of specified 'defaults', 'index' needs to be provided.'''
     if args.index == None:
-        inDir = "resources"
+        # Updated paths for single-node Ubuntu setup
+        inDir = "./resources"
         if args.defaults == "dm6":
-            args.index = '/'.join(
-                [inDir,"bowtie2_BDGP6.ensembl/Ensembl_BDGP6_genome"]
-            )
-            args.gatcfrag = '/'.join(
-                [inDir, "Ensembl_BDGP6.GATC.mod.gff"]
-            )
+            args.index = os.path.join(inDir, "bowtie2_BDGP6.ensembl", "Ensembl_BDGP6_genome")
+            args.gatcfrag = os.path.join(inDir, "Ensembl_BDGP6.GATC.mod.gff")
         elif args.defaults == "mm10":
-            args.index = '/'.join(
-                [inDir, "bowtie2_GRCm38.ensembl/bowtie2_GRCm38.ensembl"]
-                #[inDir, "bowtie2_GRCm38.exclContigs.masked/mm10.chrom.masked"]
-            )
-            args.gatcfrag = '/'.join(
-                [inDir, "bowtie2_GRCm38.ensembl/Mus_musculus.GRCm38.dna.primary_assembly.GATC.gff"]
-            )
+            args.index = os.path.join(inDir, "bowtie2_GRCm38.ensembl", "bowtie2_GRCm38.ensembl")
+            args.gatcfrag = os.path.join(inDir, "bowtie2_GRCm38.ensembl", "Mus_musculus.GRCm38.dna.primary_assembly.GATC.gff")
         else:
             sys.exit('Unsupported species: --defaults=[dm6/mm10].\n')
 
@@ -493,95 +481,61 @@ def main():
     ##----------------------------------
     sys.stdout.write('\n>Create directories & copy files\n')
     dirs = list()
-    jobIDs = list()
+    file_pairs = list()
+    
     for e in exps:
         eb = os.path.basename(e)
-        eb = re.compile('\..*\..*|\..*').sub('', eb)
+        eb = re.compile(r'\..*\..*|\..*').sub('', eb)
 
         for d in ctrls:
             db = os.path.basename(d)
-            db = re.compile('\..*\..*|\..*').sub('', db)
+            db = re.compile(r'\..*\..*|\..*').sub('', db)
 
-            dirName = dir + "/" + eb + "-vs-" + db + "/"
+            dirName = os.path.join(dir, eb + "-vs-" + db)
             sys.stdout.write('\t' + eb + '-vs-' + db + '/\n')
             evalDir(dirName)
             dirs.append(dirName)
+            
+            # Add file pair for parallel copying
+            file_pairs.append((e, d, dirName))
 
-            ##Create_copy_script
-            cpy = "cp" + \
-                " " + e + \
-                " " + dirName + \
-                "; cp " + d + \
-                " " + dirName
-            cpSH = create_sh(cpy,args.feedback)
-            #sys.stdout.write("\nList script: " + cpSH + "\n")
-
-            crnID = submit(cpSH)
-            jobIDs.append(crnID)
-
-    #jobIDs = [str(elem) for elem in jobIDs]
-    cpJobs = 'afterok:' + (':').join(jobIDs)
-    cpJobs = re.sub('\n', '', cpJobs)
-
-    ##Tester-----------------------------------------------------
-    #
-    #sys.stdout.write('Number of dirs: ' + str(len(dirs)) + '\n')
-    #sys.stdout.write('Pending jobs: ' + cpJobs + '\n')
-    #
-    ##-----------------------------------------------------------
-
-    ##Wait_until_all_dirs_include_both_'*.fastq.gz'-files
-    ##---------------------------------------------------
-    sys.stdout.write("\n>Check for presence of all '*.fastq.gz'-files\n")
-    rest = True
-    sys.stdout.write('\tWaiting for cluster.\n')
-    while rest == True:
-        cou = 0
-        for dirCurr in dirs:
-            if len(os.listdir(dirCurr))==2:
-                cou += 1
-                if not cou == len(dirs):
-                    continue
-                else:
-                    rest = False
-                    break
-            else:
-                time.sleep(1)
-                break
+    ##Copy_files_in_parallel
+    ##----------------------
+    sys.stdout.write('\n>Copying files in parallel\n')
+    copy_files_parallel(file_pairs, max_workers=args.cores)
     sys.stdout.write('\tAll files copied.\n')
 
     ##Run_damid_for_all_combinations
     ##------------------------------
-    sys.stdout.write("\t>Initialize damidseq_pipeline_vR.1 in all directories\n")
-    jobIDs = list()
+    sys.stdout.write("\n>Initialize damidseq_pipeline_vR.1 in all directories\n")
+    commands = list()
+    
     for cwd in dirs:
-        os.chdir(cwd)
-        sys.stdout.write('\t' + cwd + '\n')
+        sys.stdout.write('\t' + os.path.basename(cwd) + '\n')
         fs = [f for f in os.listdir(cwd) if os.path.isfile(os.path.join(cwd, f))]
         dam = [f for f in fs if re.search(ctrlsPre, f)]
-        #sys.stdout.write('dam: '+str(dam)+'\n')
         exp = [f for f in fs if re.search(expsPre, f)]
-        #sys.stdout.write('exp: '+str(exp)+'\n')
+
+        if not dam or not exp:
+            sys.stderr.write(f"Warning: Missing files in {cwd}\n")
+            continue
 
         ##'damid'_command
-        dsq = damuse + \
-            " --bins=300" + \
-            " --gatc_frag_file=" + args.gatcfrag + \
-            " --bowtie2_genome_dir=" + args.index + \
-            " --samtools_path=" + os.path.dirname(samuse) + "/" + \
-            " --bowtie2_path=" + os.path.dirname(bowuse) + "/" + \
-            " --dam=" + cwd + dam[0] + \
-            " " + cwd + exp[0]
-        dsqSH = create_sh(dsq,args.feedback)
-        #sys.stdout.write("\nList script:\t" + dsqSH + "\n")
+        dsq = (f"{damuse} --bins=300 "
+               f"--gatc_frag_file={args.gatcfrag} "
+               f"--bowtie2_genome_dir={args.index} "
+               f"--samtools_path={os.path.dirname(samuse)}/ "
+               f"--bowtie2_path={os.path.dirname(bowuse)}/ "
+               f"--dam={os.path.join(cwd, dam[0])} "
+               f"{os.path.join(cwd, exp[0])}")
+        
+        commands.append((dsq, cwd))
 
-        jobID = submit(dsqSH, dpdIDs=cpJobs)
-        jobIDs.append(jobID)
-
-    ##Ensure_all_jobs_are_running
-    ##---------------------------
-    sys.stdout.write('\n>Check all jobs are registered by slurm\n')
-    checkQue(jobIDs)
+    ##Execute_all_damidseq_jobs_in_parallel
+    ##-------------------------------------
+    sys.stdout.write('\n>Running damidseq pipeline jobs in parallel\n')
+    run_damidseq_parallel(commands, max_workers=args.cores)
+    sys.stdout.write('\nAll damidseq jobs completed successfully.\n')
 
 if __name__ == '__main__':
     main()
